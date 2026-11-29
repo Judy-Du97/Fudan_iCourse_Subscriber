@@ -31,57 +31,13 @@ from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
-from html import escape
 
 # Allow importing from the project root when run as `python scripts/export_course.py`
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.runtime import config
 from src.data.database import Database  # noqa: E402
-from src.api.emailer import _EMAIL_CSS, _PYGMENTS_CSS, _md_to_html  # noqa: E402
-
-# Override hardcoded pixel dimensions for PDF rendering.
-# WeasyPrint maps CSS px to physical size at 96 DPI, which makes the
-# pre-scaled latex images appear too small. This CSS lets the renderer
-# size them naturally based on the image's intrinsic dimensions instead.
-_PDF_LATEX_CSS = (
-    "img { max-width: 100% !important; height: auto !important; }\n"
-    'body { font-family: "Microsoft YaHei", sans-serif; }\n'
-)
-
-
-def _build_html(course_title: str, teacher: str, lectures: list[dict],
-                pdf: bool = False, cid_images: dict | None = None) -> str:
-    """Build a complete styled HTML document from course summaries.
-
-    Args:
-        cid_images: When provided (dict), LaTeX images are downloaded and
-                    embedded via CID references.  The dict is populated with
-                    ``{cid_name: png_bytes}`` entries for the caller to attach
-                    to the MIME message.
-    """
-    body_parts = [
-        f"<h1>{escape(course_title)}</h1>",
-        f"<p>任课教师：{escape(teacher)}</p>",
-        "<hr>",
-    ]
-    for lec in lectures:
-        body_parts.append(
-            f"<h2>{escape(lec['sub_title'])} "
-            f"<small>({escape(lec['date'])})</small></h2>"
-        )
-        body_parts.append(_md_to_html(lec["summary"], cid_images=cid_images))
-        body_parts.append("<hr>")
-
-    extra_css = f"\n{_PDF_LATEX_CSS}" if pdf else ""
-    return (
-        "<!DOCTYPE html>"
-        "<html><head><meta charset='utf-8'>"
-        f"<style>{_EMAIL_CSS}\n{_PYGMENTS_CSS}{extra_css}</style>"
-        "</head><body>"
-        + "\n".join(body_parts)
-        + "</body></html>"
-    )
+from src.api.emailer import _build_course_html, render_course_pdf  # noqa: E402
 
 
 def _build_plain(course_title: str, teacher: str, lectures: list[dict]) -> str:
@@ -293,9 +249,8 @@ def main():
             course_title, teacher, lectures = result
             titles.append(course_title)
 
-            html = _build_html(course_title, teacher, lectures, pdf=True)
             print(f"Generating PDF for {course_title}...")
-            pdf_bytes = weasyprint.HTML(string=html).write_pdf()
+            pdf_bytes = render_course_pdf(course_title, lectures, teacher)
             filename = f"{_safe_filename(course_title)}_summaries.pdf"
             attachments.append((pdf_bytes, filename))
             print(f"  PDF ready ({len(pdf_bytes)} bytes): {filename}")
@@ -347,7 +302,7 @@ def main():
             course_title, teacher, lectures = result
 
             cid_images: dict[str, bytes] = {}
-            html = _build_html(course_title, teacher, lectures,
+            html = _build_course_html(course_title, teacher, lectures,
                                cid_images=cid_images)
             plain = _build_plain(course_title, teacher, lectures)
             subject = f"[iCourse 课程摘要导出] {course_title}"
