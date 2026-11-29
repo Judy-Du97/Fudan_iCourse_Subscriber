@@ -7,10 +7,8 @@ import requests
 from io import BytesIO
 from PIL import Image
 from collections import OrderedDict
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.mime.image import MIMEImage
 from html import escape
+from email.message import EmailMessage
 from email.utils import formataddr
 from urllib.parse import quote
 
@@ -272,6 +270,58 @@ def _resolve_src(url: str, img_data: bytes | None,
     return url
 
 
+# Override hardcoded pixel dimensions for PDF rendering.
+# WeasyPrint maps CSS px to physical size at 96 DPI, which makes the
+# pre-scaled latex images appear too small. This CSS lets the renderer
+# size them naturally based on the image's intrinsic dimensions instead.
+_PDF_LATEX_CSS = (
+    "img { max-width: 100% !important; height: auto !important; }\n"
+    'body { font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }\n'
+)
+
+
+def _build_course_html(course_title: str, teacher: str, lectures: list[dict],
+                       pdf: bool = False, cid_images: dict | None = None) -> str:
+    """Build a complete styled HTML document from course summaries.
+
+    Args:
+        cid_images: When provided (dict), LaTeX images are downloaded and
+                    embedded via CID references.  The dict is populated with
+                    ``{cid_name: png_bytes}`` entries for the caller to attach
+                    to the MIME message.
+    """
+    body_parts = [f"<h1>{escape(course_title)}</h1>"]
+    if teacher:
+        body_parts.append(f"<p>任课教师：{escape(teacher)}</p>")
+    body_parts.append("<hr>")
+    for lec in lectures:
+        tag = "[更新] " if lec.get("is_update") else ""
+        body_parts.append(
+            f"<h2>{tag}{escape(lec['sub_title'])} "
+            f"<small>({escape(lec['date'])})</small></h2>"
+        )
+        body_parts.append(_md_to_html(lec["summary"], cid_images=cid_images))
+        body_parts.append("<hr>")
+
+    extra_css = f"\n{_PDF_LATEX_CSS}" if pdf else ""
+    return (
+        "<!DOCTYPE html>"
+        "<html><head><meta charset='utf-8'>"
+        f"<style>{_EMAIL_CSS}\n{_PYGMENTS_CSS}{extra_css}</style>"
+        "</head><body>"
+        + "\n".join(body_parts)
+        + "</body></html>"
+    )
+
+
+def render_course_pdf(course_title: str, lectures: list[dict], teacher: str = "") -> bytes:
+    """Render course summaries with the same layout as the manual PDF export."""
+    from weasyprint import HTML
+
+    html = _build_course_html(course_title, teacher, lectures, pdf=True)
+    return HTML(string=html).write_pdf()
+
+
 class Emailer:
     """Send course summary emails via QQ SMTP SSL."""
 
@@ -285,9 +335,7 @@ class Emailer:
     def send(self, items: list[dict]) -> bool:
         """Send a single email containing all lecture summaries.
 
-        LaTeX formulas are rendered as PNG images and embedded directly into
-        the email via CID attachments, so they display on all clients
-        (including mobile) without loading external images.
+        Each course is rendered as a PDF attachment.
 
         Args:
             items: List of dicts, each with keys:
@@ -296,7 +344,7 @@ class Emailer:
                    is_update — bool, True for re-summarized lectures (v2
                                PPT-aware format replacing an older v1 summary).
                                Adds an "（含 PPT 识别·更新）" subject suffix and
-                               an inline 更新 badge per affected lecture.
+                               a 更新 label per affected lecture.
 
         Returns:
             True if email was sent successfully, False otherwise.
@@ -317,102 +365,27 @@ class Emailer:
         if any_update:
             subject += "（含 PPT 识别·更新）"
 
-        # Plain text (Markdown as-is, readable without rendering)
-        plain_sections = []
-        for course_title, lectures in courses.items():
-            plain_sections.append(f"{'=' * 40}")
-            plain_sections.append(f"课程：{course_title}")
-            plain_sections.append(f"{'=' * 40}")
-            for lec in lectures:
-                tag = "[更新] " if lec.get("is_update") else ""
-                plain_sections.append(
-                    f"\n--- {tag}{lec['sub_title']} ({lec['date']}) ---\n"
-                )
-                plain_sections.append(lec["summary"])
-        plain = "\n".join(plain_sections)
-
-        # HTML (Markdown → styled HTML with CID-embedded LaTeX images)
-        cid_images: dict[str, bytes] = {}
-
-        # Pre-compute one anchor ID per course so TOC and headings stay in sync
-        course_anchors = {
-            course_title: f"course-{i}"
-            for i, course_title in enumerate(courses)
-        }
-
-        # Build table of contents
-        toc_items = [
-            f'<li><a href="#{anchor}" style="color:#3498db;text-decoration:none;">'
-            f"{escape(course_title)}</a></li>"
-            for course_title, anchor in course_anchors.items()
-        ]
-        toc_html = (
-            '<nav style="background:#f8f9fa;border:1px solid #e0e0e0;'
-            'border-radius:6px;padding:16px 20px;margin-bottom:28px;">'
-            '<strong style="color:#2c3e50;font-size:16px;">目录</strong>'
-            '<ol style="margin:8px 0 0;padding-left:20px;">'
-            + "\n".join(toc_items)
-            + "</ol></nav>"
-        )
-
-        update_badge = (
-            '<span style="background:#ff9800;color:white;padding:2px 8px;'
-            'border-radius:3px;font-size:12px;margin-right:8px;'
-            'vertical-align:middle;">更新</span>'
-        )
-
-        body_parts = [toc_html]
-        for course_title, lectures in courses.items():
-            anchor = course_anchors[course_title]
-            body_parts.append(f'<h2 id="{anchor}">{escape(course_title)}</h2>')
-            for lec in lectures:
-                badge = update_badge if lec.get("is_update") else ""
-                body_parts.append(
-                    f"<h3>{badge}{escape(lec['sub_title'])} "
-                    f"<small>({escape(lec['date'])})</small></h3>"
-                )
-                body_parts.append(
-                    _md_to_html(lec["summary"], cid_images=cid_images)
-                )
-                body_parts.append("<hr>")
-
-        html = (
-            "<!DOCTYPE html>"
-            "<html><head><meta charset='utf-8'>"
-            f"<style>{_EMAIL_CSS}\n{_PYGMENTS_CSS}</style>"
-            "</head><body>"
-            + "\n".join(body_parts)
-            + "</body></html>"
-        )
-
-        # Build MIME: related > alternative > (plain, html) + image attachments
-        msg = MIMEMultipart("related")
+        msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = formataddr(("iCourse Subscriber", self.sender))
         msg["To"] = self.receiver
+        course_list = "\n".join(f"• {part}" for part in parts)
+        msg.set_content(f"本次更新 {len(items)} 个课次，课程摘要见 PDF 附件。\n\n{course_list}")
 
-        msg_alt = MIMEMultipart("alternative")
-        msg_alt.attach(MIMEText(plain, "plain", "utf-8"))
-        msg_alt.attach(MIMEText(html, "html", "utf-8"))
-        msg.attach(msg_alt)
+        for index, (course_title, lectures) in enumerate(courses.items(), start=1):
+            safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", course_title).strip(" .")
+            filename = f"{index:02d}-{safe_title[:80] or '课程'}-课程摘要.pdf"
+            pdf = render_course_pdf(course_title, lectures)
+            msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=filename)
 
-        # Attach CID images
-        for cid, png_data in cid_images.items():
-            img_part = MIMEImage(png_data, "png")
-            img_part.add_header("Content-ID", f"<{cid}>")
-            img_part.add_header("Content-Disposition", "inline",
-                                filename=f"{cid}.png")
-            msg.attach(img_part)
-
-        if cid_images:
-            print(f"[Emailer] Embedded {len(cid_images)} LaTeX images as CID")
+        print(f"[Emailer] Attached {len(courses)} course PDF(s).")
 
         # Retry with exponential backoff
         for attempt in range(3):
             try:
                 with smtplib.SMTP_SSL(self.host, self.port) as server:
                     server.login(self.sender, self.password)
-                    server.sendmail(self.sender, self.receiver, msg.as_string())
+                    server.send_message(msg, from_addr=self.sender, to_addrs=[self.receiver])
                 print(f"[Emailer] Sent: {subject}")
                 return True
             except Exception as e:
